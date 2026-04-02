@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Data (too large for git)
+data/
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.mat
+
+# Experiments (checkpoints, logs, vis)
+experiments/
+*.pth
+*.pt
+nohup.out
+
+# POC experiments (large images)
+POC/
+tests/
+
+# Images
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.tif
+*.tiff
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temp
+/tmp/
+*.log
+=1.4.0

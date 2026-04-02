@@ -1,0 +1,121 @@
+# =============================================================================
+# DPP v2 (Dense Physical Prompting) 全局配置
+# =============================================================================
+
+model:
+  # ---- SpectralAdapter ----
+  c_anchor: 64                    # 锚点维度 (64 平衡光谱保真度和显存, 204波段压缩3.2×)
+  d_model: 64                    # CWPE 编码维度
+  n_heads: 4                     # Adapter CrossAttention 头数
+  wav_min: 350.0                 # 最小波长 (nm) — 覆盖 Tokyo Tech 360nm
+  wav_max: 1100.0                # 最大波长 (nm) — 覆盖 LibHSI 1004nm
+
+  # ---- SS-UNet Backbone (Hourglass DiT for HSI) ----
+  backbone:
+    type: "ssunet"               # Hourglass SS-DiT (多尺度 U-Net)
+    encoder_blocks: [2, 4]       # 每个 encoder 层级的 block 数
+    bottleneck_blocks: 8         # 瓶颈层 block 数
+    dims: [128, 256, 512]        # 内部通道数 (c_anchor=32→128投影, 瓶颈512=ViT-Base级)
+    n_heads: 8                   # 注意力头数 → head_dim: [16, 32, 64]
+    window_sizes: [8, 16, 32]    # 分层级窗口: [局部8, 中等16, 瓶颈32]
+    ffn_expansion: 2             # GatedFFN 扩展比
+    t_dim: 256                   # 时间步嵌入维度 (独立于c_anchor, 避免投影比过高)
+    # 架构: 256×256 input, c_anchor=32
+    #   InputProj: 32 → 128  (自动投影)
+    #   Enc-0: 2 blocks @ 256×256, dim=128, w=8,  head_dim=16  → skip0
+    #   Enc-1: 4 blocks @ 128×128, dim=256, w=16, head_dim=32  → skip1
+    #   Bottleneck: 8 blocks @ 64×64, dim=512, w=32, head_dim=64 (ViT标准!)
+    #   Dec-1: 4 blocks @ 128×128, dim=256, w=16
+    #   Dec-0: 2 blocks @ 256×256, dim=128, w=8
+    #   OutputProj: 128 → 32  (零初始化)
+    #   Total: 20 blocks
+
+  # ---- 噪声类型头 ----
+  noise_head:
+    hidden_dim: 64                # NoiseHead 隐层维度
+    n_ops: 11                    # 退化算子数量
+
+  # ---- 解码器 ----
+  enable_decoder: true            # 启用 SpectralDecoder
+
+# ---- 数据 ----
+data:
+  patch_size: 256                  # 空间裁剪大小 (256 → backbone 下到 64)
+  batch_size: 8                   # per GPU (实测含退化管线~56GB, DDP安全)
+  gradient_accumulation_steps: 1   # 无需累积, batch=8×4GPU=32 全局
+  num_workers: 8                  # per GPU
+
+  # 双波段分组 (5 个数据集)
+  groups:
+    vis:                          # 400-700nm 可见光组
+      datasets:
+        - path: "./data/cleaned/ntire"
+        - path: "./data/cleaned/tokyotech"
+        - path: "./data/cleaned/harvard"
+    visnir:                       # 400-1000nm 可见-近红外组
+      datasets:
+        - path: "./data/cleaned/hytexila"
+        - path: "./data/cleaned/libhsi"
+
+  # 退化管线参数
+  degradation:
+    n_cascade: [1, 3]             # 随机级联算子数范围
+    # P_optics
+    blur_sigma_range: [0.5, 5.0]
+    downscale_range: [2, 4]
+    illumination_shift: 0.2
+    # P_sensor
+    gaussian_noise_sigma: [0.01, 0.1]
+    poisson_scale: [0.5, 5.0]
+    dead_pixel_ratio: [0.0, 0.005]
+    stripe_prob: 0.3
+    stripe_intensity: [0.05, 0.3]
+    impulse_noise_ratio: [0.001, 0.02]
+    # P_hsi
+    spectral_smooth_sigma: [0.3, 3.0]
+    smile_shift_pixels: [0.0, 2.0]
+    keystone_shift_pixels: [0.0, 2.0]
+
+  # 光谱裁剪增强
+  spectral_augment:
+    enabled: true
+    min_bands: 16                 # 最少保留波段数
+    prob: 0.5                     # 触发概率
+
+# ---- 连续退化建模 (Flow Matching) ----
+flow_matching:
+  t_sampling: "beta"              # 'beta' | 'uniform'
+  beta_a: 0.5                    # Beta 分布参数
+  beta_b: 1.0
+  noise_mask_t: 0.5              # L_noise 仅在 t < 此值时启用
+
+
+# ---- 训练 ----
+training:
+  epochs: 100
+  lr: 0.0001
+  weight_decay: 0.00001
+  scheduler: "cosine"
+  warmup_epochs: 5
+
+  # 损失权重
+  alpha: 0.1                     # L_noise 权重 (降低, 防止梯度被 L_noise 主导)
+  gamma: 0.1                     # 预留
+
+  # 损失预热 (Loss Warmup) — 代替分阶段训练
+  loss_warmup:
+    noise_start: 0.15            # L_noise 从 15% epoch (epoch 15) 开始渐入
+    noise_end: 0.30              # L_noise 在 30% epoch (epoch 30) 达到全权重
+    recon_start: 0.05            # L_recon 从 5% epoch 开始渐入
+    recon_end: 0.15              # L_recon 在 15% epoch 达到全权重
+
+  grad_clip: 1.0
+  save_every: 10
+  log_every: 10
+  val_every: 1
+
+# ---- 路径 ----
+paths:
+  output_dir: "./experiments"
+  checkpoint_dir: "./experiments/checkpoints"
+  log_dir: "./experiments/logs"
