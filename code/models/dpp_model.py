@@ -21,6 +21,7 @@ Dense Physical Prompting v2 完整流水线:
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from typing import Optional
 
 from .spectral_adapter import SpectralAdapter
@@ -29,6 +30,64 @@ from .ssdit import SSDiTBackbone, SSUNetBackbone
 from .timestep_embed import TimeEmbedding
 from .noise_head import NoiseTypeHead
 
+
+class SpatialAdaptivePromptGen(nn.Module):
+    """空间自适应退化感知提示生成器。
+
+    v1 (旧): GAP → MLP → [B, t_dim] (全局, 丢失空间信息)
+    v2 (新): 同时生成:
+        - global_prompt [B, t_dim]: 融入 t_emb, 控制 AdaLN-Zero
+        - spatial_prompt [B, C, H, W]: 调制 backbone 输入,
+          在退化严重区域给更强的修复信号
+
+    物理直觉:
+        退化是空间不均匀的 (如条纹只在某些列, 死像素在某些位置)
+        空间提示图让 backbone 知道"哪里需要重点修复"
+    """
+
+    def __init__(self, c_anchor: int, t_dim: int) -> None:
+        super().__init__()
+        self.c_anchor = c_anchor
+        self.t_dim = t_dim
+
+        # 全局分支: 生成 t_emb 融合用的全局提示
+        self.global_branch = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(c_anchor, t_dim),
+            nn.GELU(),
+            nn.Linear(t_dim, t_dim),
+        )
+        # 零初始化
+        nn.init.zeros_(self.global_branch[-1].weight)
+        nn.init.zeros_(self.global_branch[-1].bias)
+
+        # 空间分支: 生成空间自适应调制图
+        self.spatial_branch = nn.Sequential(
+            nn.Conv2d(c_anchor, c_anchor // 2, 3, padding=1, bias=False),
+            nn.GroupNorm(1, c_anchor // 2),
+            nn.GELU(),
+            nn.Conv2d(c_anchor // 2, c_anchor // 4, 3, padding=1, bias=False),
+            nn.GroupNorm(1, c_anchor // 4),
+            nn.GELU(),
+            nn.Conv2d(c_anchor // 4, c_anchor, 1),
+        )
+        # 零初始化: 初始时空间调制 ≈ 0 (残差学习)
+        nn.init.zeros_(self.spatial_branch[-1].weight)
+        nn.init.zeros_(self.spatial_branch[-1].bias)
+
+    def forward(self, feat: torch.Tensor):
+        """
+        Args:
+            feat: [B, C_anchor, H, W] — adapter 特征
+
+        Returns:
+            global_prompt: [B, t_dim] — 融入 t_emb
+            spatial_prompt: [B, C_anchor, H, W] — 调制 backbone 输入
+        """
+        global_prompt = self.global_branch(feat)      # [B, t_dim]
+        spatial_prompt = self.spatial_branch(feat)     # [B, C, H, W]
+        return global_prompt, spatial_prompt
 
 class DPPModel(nn.Module):
     """DPP v2 完整模型。
@@ -128,19 +187,11 @@ class DPPModel(nn.Module):
                 encoder_dims=encoder_dims,
             )
 
-        # 7. PromptIR: 退化感知提示生成器
-        #    从 adapter 特征生成内容感知 prompt, 融合到 t_emb 中
-        #    让 backbone 的 AdaLN-Zero 同时感知时间步 + 输入内容
-        self.prompt_gen = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),   # [B, C_anchor, H, W] → [B, C_anchor, 1, 1]
-            nn.Flatten(),              # [B, C_anchor]
-            nn.Linear(c_anchor, t_dim),
-            nn.GELU(),
-            nn.Linear(t_dim, t_dim),
-        )
-        # 零初始化: 初始时 prompt ≈ 0, 不干扰时间步条件
-        nn.init.zeros_(self.prompt_gen[-1].weight)
-        nn.init.zeros_(self.prompt_gen[-1].bias)
+        # 7. PromptIR: 空间自适应退化感知提示生成器
+        #    v2: 同时生成全局 prompt (融入 t_emb) + 空间提示图 (调制 backbone 输入)
+        #    在退化严重的区域给更强的修复信号
+        self.prompt_gen = SpatialAdaptivePromptGen(c_anchor, t_dim)
+        
 
     def encode(
         self,
@@ -212,9 +263,11 @@ class DPPModel(nn.Module):
         t_emb = None
         if t is not None:
             t_emb = self.time_embed(t)  # [B, t_dim]
-            # PromptIR: 退化感知提示 — 从输入特征生成, 与 t_emb 融合
-            prompt = self.prompt_gen(adapter_feat)  # [B, t_dim]
-            t_emb = t_emb + prompt  # 融合: backbone 同时感知时间 + 内容
+            # PromptIR v2: 空间自适应退化感知提示
+            global_prompt, spatial_prompt = self.prompt_gen(adapter_feat)
+            t_emb = t_emb + global_prompt  # 全局提示融入时间步条件
+            # 空间提示调制 backbone 输入: 退化严重区域获得更强修复信号
+            adapter_feat = adapter_feat + spatial_prompt
 
         # 3. SS-DiT Backbone (t-conditioned)
         #    backbone_out 直接作为退化修正向量 corr_pred

@@ -13,13 +13,13 @@ model:
   # ---- SS-UNet Backbone (Hourglass DiT for HSI) ----
   backbone:
     type: "ssunet"               # Hourglass SS-DiT (多尺度 U-Net)
-    encoder_blocks: [2, 4]       # 每个 encoder 层级的 block 数
-    bottleneck_blocks: 8         # 瓶颈层 block 数
-    dims: [128, 256, 512]        # 内部通道数 (c_anchor=32→128投影, 瓶颈512=ViT-Base级)
+    encoder_blocks: [2, 3]       # 增强: [2,2]→[2,3]
+    bottleneck_blocks: 4         # 增强: 4→6
+    dims: [96, 192, 384]         # 增强: [64,128,256]→[96,192,384]
     n_heads: 8                   # 注意力头数 → head_dim: [16, 32, 64]
     window_sizes: [8, 16, 32]    # 分层级窗口: [局部8, 中等16, 瓶颈32]
     ffn_expansion: 2             # GatedFFN 扩展比
-    t_dim: 256                   # 时间步嵌入维度 (独立于c_anchor, 避免投影比过高)
+    t_dim: 192                   # 瘦身: 256→192
     # 架构: 256×256 input, c_anchor=32
     #   InputProj: 32 → 128  (自动投影)
     #   Enc-0: 2 blocks @ 256×256, dim=128, w=8,  head_dim=16  → skip0
@@ -41,7 +41,7 @@ model:
 # ---- 数据 ----
 data:
   patch_size: 256                  # 空间裁剪大小 (256 → backbone 下到 64)
-  batch_size: 8                   # per GPU (实测含退化管线~56GB, DDP安全)
+  batch_size: 8                    # per GPU (3D conv 204ch@256² 限制)
   gradient_accumulation_steps: 1   # 无需累积, batch=8×4GPU=32 全局
   num_workers: 8                  # per GPU
 
@@ -67,14 +67,15 @@ data:
     # P_sensor
     gaussian_noise_sigma: [0.01, 0.1]
     poisson_scale: [0.5, 5.0]
-    dead_pixel_ratio: [0.0, 0.005]
-    stripe_prob: 0.3
-    stripe_intensity: [0.05, 0.3]
+    dead_pixel_ratio: [0.001, 0.02]     # 0.5%→2%, 增大可见度让模型学到
+    dead_pixel_cluster: true             # 启用簇死像素 (真实传感器)
+    stripe_prob: 0.5
+    stripe_intensity: [0.05, 0.5]
     impulse_noise_ratio: [0.001, 0.02]
     # P_hsi
     spectral_smooth_sigma: [0.3, 3.0]
-    smile_shift_pixels: [0.0, 2.0]
-    keystone_shift_pixels: [0.0, 2.0]
+    smile_shift_pixels: [0.0, 1.0]      # 2→1, 真实 Smile 一般 <1 像素
+    keystone_shift_pixels: [0.0, 1.0]   # 2→1, 同上
 
   # 光谱裁剪增强
   spectral_augment:
@@ -99,7 +100,7 @@ training:
   warmup_epochs: 5
 
   # 损失权重
-  alpha: 0.1                     # L_noise 权重 (降低, 防止梯度被 L_noise 主导)
+  alpha: 0.03                    # L_noise 权重 (降低到3%, 防止梯度被 L_noise 主导)
   gamma: 0.1                     # 预留
 
   # 损失预热 (Loss Warmup) — 代替分阶段训练

@@ -134,14 +134,16 @@ def compute_losses(
     noise_warmup_end: float = 0.3,
     reconstructed: torch.Tensor = None,
     clean_image: torch.Tensor = None,
+    sam_weight: float = 0.1,
     **kwargs,  # 兼容旧参数
 ) -> dict:
     """计算 DPP v2 损失函数。
 
     Loss 结构:
-        total = L_recon + α·noise_w·L_noise
+        total = L_recon + β·L_sam + α·noise_w·L_noise
 
         - L_recon: 主 Loss — 图像空间重建 Charbonnier
+        - L_sam:   光谱角 — 保证光谱分布一致性 (SAM)
         - L_noise: 辅助 — 噪声分类 BCE (带 warmup)
     """
     device = noise_logits.device
@@ -149,11 +151,19 @@ def compute_losses(
 
     # L_recon: 图像空间重建 (主 Loss)
     L_recon = torch.tensor(0.0, device=device)
+    L_sam = torch.tensor(0.0, device=device)
     if reconstructed is not None and clean_image is not None:
         L_recon = torch.sqrt((reconstructed - clean_image) ** 2 + eps).mean()
 
+        # L_sam: Spectral Angle Mapper Loss
+        # SAM = arccos( <pred, clean> / (||pred|| × ||clean||) )
+        # 直接优化光谱角度, 让每个像素的光谱曲线形状一致
+        pred_norm = F.normalize(reconstructed, p=2, dim=1)  # 沿波段维度归一化
+        clean_norm = F.normalize(clean_image, p=2, dim=1)
+        cos_sim = (pred_norm * clean_norm).sum(dim=1).clamp(-1 + eps, 1 - eps)
+        L_sam = torch.acos(cos_sim).mean()  # SAM in radians
+
     # L_noise: 噪声类型分类 (带 warmup, 低 t 时信号更强)
-    #   注意: 始终计算 L_noise (即使 warmup 权重=0), 确保 DDP 所有参数参与计算图
     noise_w = _warmup_weight(epoch, total_epochs, noise_warmup_start, noise_warmup_end)
     soft_weight = (1 - t)
     bce = F.binary_cross_entropy_with_logits(
@@ -161,11 +171,12 @@ def compute_losses(
     ).mean(dim=-1)
     L_noise = (soft_weight * bce).mean()
 
-    total = L_recon + alpha * noise_w * L_noise
+    total = L_recon + sam_weight * L_sam + alpha * noise_w * L_noise
 
     return {
         "total": total,
         "L_recon": L_recon,
+        "L_sam": L_sam,
         "L_noise": L_noise,
         "noise_w": noise_w,
     }
@@ -514,7 +525,7 @@ def train(
     warmup_epochs = train_cfg.get("warmup_epochs", 5)
     # BF16: fp16 的速度 + fp32 的数值范围 (max=3.4e38), 不需要 GradScaler
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
-    scaler = torch.cuda.amp.GradScaler(
+    scaler = torch.amp.GradScaler('cuda',
         enabled=False,  # bf16 不需要 loss scaling
     )
     use_amp = use_amp and (device.type == 'cuda')
@@ -545,7 +556,7 @@ def train(
 
     # CSV 日志: 记录每个 epoch 的训练/验证指标
     csv_path = os.path.join(log_dir, "training_log.csv")
-    csv_fields = ["epoch", "train_total", "train_recon", "train_noise",
+    csv_fields = ["epoch", "train_total", "train_recon", "train_sam", "train_noise",
                   "val_loss", "psnr_db", "sam_deg", "noise_f1",
                   "lr", "noise_weight", "epoch_time_s"]
     if is_main_process(rank):
@@ -563,7 +574,7 @@ def train(
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
 
-        epoch_losses = {"total": 0, "L_recon": 0, "L_noise": 0}
+        epoch_losses = {"total": 0, "L_recon": 0, "L_sam": 0, "L_noise": 0}
         n_batches = 0
 
         for batch_idx, batch in enumerate(train_loader):
@@ -573,7 +584,7 @@ def train(
             maybe_no_sync = model.no_sync if (ddp and not is_update_step) else contextlib.nullcontext
 
             with maybe_no_sync():
-                with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
+                with torch.amp.autocast('cuda', enabled=use_amp, dtype=amp_dtype):
 
                     group_losses = []
 
@@ -684,6 +695,7 @@ def train(
         log(
             f"Epoch [{epoch:>3d}/{epochs}]  "
             f"Train: L_recon={epoch_losses['L_recon']:.6f} "
+            f"L_sam={epoch_losses['L_sam']:.4f} "
             f"L_noise={epoch_losses['L_noise']:.4f}×{cur_noise_w:.2f}  "
             f"total={epoch_losses['total']:.6f}  |  "
             f"LR={lr_now:.2e}  |  Time={epoch_time:.0f}s  |  ETA={eta_h}h{eta_m:02d}m", rank
@@ -698,6 +710,7 @@ def train(
         noise_f1 = 0.0
 
         if run_val:
+            torch.cuda.empty_cache()  # 释放训练缓存, 给验证腾空间
             model.eval()
             val_loss_local = torch.tensor(0.0, device=device)
             val_batches_local = torch.tensor(0, device=device)
@@ -806,6 +819,7 @@ def train(
             )
 
         # ---- 可视化 (仅 rank 0) ----
+        torch.cuda.empty_cache()  # 释放验证缓存
         if is_main_process(rank):
             vis_dir = os.path.join(log_dir, "vis")
             try:
@@ -854,6 +868,7 @@ def train(
                     epoch,
                     f"{epoch_losses['total']:.6f}",
                     f"{epoch_losses['L_recon']:.6f}",
+                    f"{epoch_losses['L_sam']:.6f}",
                     f"{epoch_losses['L_noise']:.6f}",
                     f"{val_loss:.6f}",
                     f"{psnr_mean:.2f}",

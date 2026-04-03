@@ -44,3 +44,4 @@ Thumbs.db
 /tmp/
 *.log
 =1.4.0
+nohup_*.out

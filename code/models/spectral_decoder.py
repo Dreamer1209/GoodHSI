@@ -1,16 +1,13 @@
 """
-spectral_decoder.py — U-Net² 增强型光谱解码器
-================================================
+spectral_decoder.py — U-Net² 增强型光谱解码器 (v3)
+====================================================
 将 c_anchor 维特征空间解码回任意 C_in 的图像空间,
 同时融合 backbone 多尺度 encoder 特征和原始输入 skip connection。
 
-核心设计 (U-Net²):
-    1. Cross-Attention: Q=CWPE(input_wav), K=CWPE(anchor_wav), V=feat
-       将 c_anchor → C_in (光谱解压)
-    2. 多尺度特征融合: 接收 backbone encoder 的多尺度特征
-       [128, H, W] + [256, H/2, W/2] → 投影 → 上采样 → 逐波段融合
-       为 decoder 补充高分辨率纹理和中尺度结构细节
-    3. Skip Fusion: 逐波段融合解码结果 + 多尺度特征 + 原始输入
+v3 改动 (vs v2):
+    1. 增加 SpectralSelfAttention: 波段间自注意力, 保证光谱连续性
+    2. 增强 3D Spectral Refinement: 更深的 3D 卷积, 利用 HSI 相邻波段高相关性
+    3. Skip Fusion 增强: 引入 spatial-aware gating (用退化热力图调制)
 
 Tensor Shape:
     输入: feat_clean [B, C_anchor, H, W]
@@ -47,17 +44,9 @@ class MultiScaleProjector(nn.Module):
             nn.init.normal_(proj[0].weight, std=0.01)
 
     def forward(self, encoder_features: list, target_size: tuple) -> torch.Tensor:
-        """
-        Args:
-            encoder_features: list of [B, dim_i, H_i, W_i]
-            target_size: (H, W) — 目标空间分辨率
-
-        Returns:
-            [B, out_channels, H, W]
-        """
         out = None
         for feat, proj in zip(encoder_features, self.projectors):
-            projected = proj(feat)  # [B, out_ch, H_i, W_i]
+            projected = proj(feat)
             if projected.shape[2:] != target_size:
                 projected = F.interpolate(
                     projected, size=target_size,
@@ -70,8 +59,81 @@ class MultiScaleProjector(nn.Module):
         return out
 
 
+class SpectralSelfAttention(nn.Module):
+    """光谱自注意力 — 波段间信息交换。
+
+    对每个空间位置 (h,w), 让 C_in 个波段之间做自注意力,
+    保证相邻波段语义一致 + 光谱连续性。
+
+    复杂度: O(C_in² × H × W) — C_in 通常 <= 204, 可控
+    """
+
+    def __init__(self, hidden_dim: int = 32, n_heads: int = 4):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.n_heads = n_heads
+        self.head_dim = hidden_dim // n_heads
+
+        # 将每个波段的像素值(1维)投影到 hidden_dim
+        self.band_proj = nn.Linear(1, hidden_dim)
+
+        self.qkv = nn.Linear(hidden_dim, hidden_dim * 3)
+        self.out_proj = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        # 零初始化: 初始时该模块输出 ≈ 0
+        nn.init.zeros_(self.out_proj[-1].weight)
+        nn.init.zeros_(self.out_proj[-1].bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: [B, C_in, H, W]
+        Returns:
+            x + correction: [B, C_in, H, W]
+        """
+        B, C, H, W = x.shape
+
+        # 降采样空间分辨率以节省显存
+        if H > 32 or W > 32:
+            x_ds = F.adaptive_avg_pool2d(x, (min(H, 32), min(W, 32)))
+        else:
+            x_ds = x
+
+        _, _, Hd, Wd = x_ds.shape
+
+        # [B, C, Hd, Wd] → [B*Hd*Wd, C, 1] → 投影 → [B*Hd*Wd, C, hidden]
+        x_flat = x_ds.permute(0, 2, 3, 1).reshape(B * Hd * Wd, C, 1)
+        x_proj = self.band_proj(x_flat)  # [N, C, hidden]
+
+        # QKV
+        qkv = self.qkv(x_proj)  # [N, C, 3*hidden]
+        q, k, v = qkv.chunk(3, dim=-1)
+
+        # Multi-head attention (Flash Attention — O(N) 内存)
+        N = q.shape[0]
+        q = q.view(N, C, self.n_heads, self.head_dim).permute(0, 2, 1, 3).contiguous()
+        k = k.view(N, C, self.n_heads, self.head_dim).permute(0, 2, 1, 3).contiguous()
+        v = v.view(N, C, self.n_heads, self.head_dim).permute(0, 2, 1, 3).contiguous()
+
+        out = F.scaled_dot_product_attention(q, k, v)  # [N, heads, C, head_dim]
+
+        out = out.permute(0, 2, 1, 3).reshape(N, C, self.hidden_dim)
+        correction = self.out_proj(out).squeeze(-1)  # [N, C]
+
+        # 上采样回原分辨率
+        correction = correction.view(B, Hd, Wd, C).permute(0, 3, 1, 2)  # [B, C, Hd, Wd]
+        if correction.shape[2:] != (H, W):
+            correction = F.interpolate(correction, size=(H, W),
+                                       mode='bilinear', align_corners=False)
+
+        return x + correction
+
+
 class SpectralDecoder(nn.Module):
-    """U-Net² 增强型光谱解码器。
+    """U-Net² 增强型光谱解码器 (v3)。
 
     Args:
         adapter: SpectralAdapter 实例 (共享其 anchor_wavelengths)
@@ -81,7 +143,7 @@ class SpectralDecoder(nn.Module):
     """
 
     def __init__(self, adapter, encoder_dims: list = None,
-                 skip_hidden: int = 16, ms_channels: int = 32) -> None:
+                 skip_hidden: int = 48, ms_channels: int = 64) -> None:
         super().__init__()
 
         # 从 adapter 获取架构参数
@@ -121,8 +183,6 @@ class SpectralDecoder(nn.Module):
         self.has_multi_scale = encoder_dims is not None and len(encoder_dims) > 0
         if self.has_multi_scale:
             self.ms_projector = MultiScaleProjector(encoder_dims, ms_channels)
-            # 将多尺度特征从空间域转换为逐波段信号
-            # ms_channels → 1 per band (shared across all bands)
             self.ms_to_band = nn.Sequential(
                 nn.Conv2d(ms_channels, ms_channels, 3, padding=1, groups=ms_channels),
                 nn.GELU(),
@@ -131,7 +191,7 @@ class SpectralDecoder(nn.Module):
             nn.init.normal_(self.ms_to_band[-1].weight, std=0.01)
             nn.init.zeros_(self.ms_to_band[-1].bias)
 
-        # ========== 3. Skip Fusion ==========
+        # ========== 3. Skip Fusion (增强版: 含 spatial gating) ==========
         n_fusion_in = 3 if self.has_multi_scale else 2
         self.skip_fusion = nn.Sequential(
             nn.Conv2d(n_fusion_in, skip_hidden, 3, padding=1),
@@ -143,16 +203,19 @@ class SpectralDecoder(nn.Module):
         nn.init.normal_(self.skip_fusion[-1].weight, std=0.01)
         nn.init.zeros_(self.skip_fusion[-1].bias)
 
-        # ========== 4. 3D Spectral Refinement ==========
-        # 沿光谱轴 kernel=3: 每个波段看左右邻居, 利用 HSI 相邻波段高相关性
-        # [B, 1, C, H, W] → Conv3d → [B, 1, C, H, W]
-        spec_hidden = 8
+        # ========== 4. 光谱自注意力 (NEW: 波段间信息交换) ==========
+        self.spectral_self_attn = SpectralSelfAttention(hidden_dim=64, n_heads=4)
+
+        # ========== 5. 3D Spectral Refinement (轻量版) ==========
+        spec_hidden = 4  # 16→4: 减少显存 (204ch×256² 很大)
         self.spectral_refine = nn.Sequential(
-            nn.Conv3d(1, spec_hidden, kernel_size=(3, 3, 3), padding=(1, 1, 1)),
+            nn.Conv3d(1, spec_hidden, kernel_size=(5, 3, 3), padding=(2, 1, 1)),
+            nn.GELU(),
+            nn.Conv3d(spec_hidden, spec_hidden, kernel_size=(3, 1, 1), padding=(1, 0, 0)),
             nn.GELU(),
             nn.Conv3d(spec_hidden, 1, kernel_size=(3, 1, 1), padding=(1, 0, 0)),
         )
-        # 零初始化: 初始时该模块输出 ≈ 0, 残差学习
+        # 零初始化
         nn.init.zeros_(self.spectral_refine[-1].weight)
         nn.init.zeros_(self.spectral_refine[-1].bias)
 
@@ -201,10 +264,7 @@ class SpectralDecoder(nn.Module):
 
     def _fuse_skip(self, coarse: torch.Tensor, skip_x: torch.Tensor,
                    ms_band: torch.Tensor = None) -> torch.Tensor:
-        """逐波段融合: cross-attn 输出 + skip + 多尺度特征。
-
-        强制 fp32 防止 bf16/fp16 梯度溢出。
-        """
+        """逐波段融合: cross-attn 输出 + skip + 多尺度特征。"""
         B, C, H, W = coarse.shape
 
         if ms_band is not None:
@@ -214,9 +274,7 @@ class SpectralDecoder(nn.Module):
 
         n_in = paired.shape[2]
         paired = paired.view(B * C, n_in, H, W)
-
         fused = self.skip_fusion(paired)  # [B*C, 1, H, W]
-
         fused = fused.view(B, C, H, W)
         return fused
 
@@ -227,7 +285,7 @@ class SpectralDecoder(nn.Module):
         input_wavelengths: torch.Tensor,
         encoder_features: list = None,
     ) -> torch.Tensor:
-        """U-Net² 解码: 特征空间 → 图像空间 + 多尺度融合 + skip。
+        """U-Net² 解码: 特征空间 → 图像空间 + 多尺度融合 + skip + 光谱注意力。
 
         Args:
             feat: [B, C_anchor, H, W] — backbone 修正后的特征
@@ -273,17 +331,23 @@ class SpectralDecoder(nn.Module):
         ms_band = None
         if self.has_multi_scale and encoder_features is not None:
             ms_feat = self.ms_projector(encoder_features, (H, W))  # [B, ms_ch, H, W]
-            # 将多尺度空间特征广播到每个波段
             ms_band_spatial = self.ms_to_band(ms_feat)  # [B, 1, H, W]
             ms_band = ms_band_spatial.expand(B, C_in, H, W)  # [B, C_in, H, W]
 
         # Step 3: Skip fusion (逐波段融合)
         residual = self._fuse_skip(coarse, skip_x, ms_band)  # [B, C_in, H, W]
 
-        # Step 4: 3D Spectral Refinement (跨波段信息交换)
-        # [B, C_in, H, W] → [B, 1, C_in, H, W] → Conv3d → [B, 1, C_in, H, W]
+        # Step 4: 光谱自注意力 (NEW: 波段间信息交换, 保证光谱连续性)
+        residual = self.spectral_self_attn(residual)
+
+        # Step 5: 3D Spectral Refinement (gradient checkpoint 节省显存)
         residual_3d = residual.unsqueeze(1)  # [B, 1, C, H, W]
-        spectral_correction = self.spectral_refine(residual_3d).squeeze(1)  # [B, C, H, W]
-        residual = residual + spectral_correction  # 残差: 加上跨波段修正
+        if self.training and self.gradient_checkpointing:
+            spectral_correction = torch.utils.checkpoint.checkpoint(
+                self.spectral_refine, residual_3d, use_reentrant=False
+            ).squeeze(1)
+        else:
+            spectral_correction = self.spectral_refine(residual_3d).squeeze(1)
+        residual = residual + spectral_correction
 
         return residual
