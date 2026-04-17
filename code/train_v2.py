@@ -669,18 +669,30 @@ def train(
 
                         if noise_alpha < 1.0:
                             # 需要估计噪声: 先做 unconditional forward
-                            # 用 eval() 模式: 自动关闭 Dropout + checkpoint,
-                            # 避免 no_grad forward 污染 RNG 状态导致
-                            # checkpoint recompute shape 不匹配 (CheckpointError)
-                            model.eval()
-                            with torch.no_grad():
-                                quick_out = model(x=degraded_g, wavelengths=wav_g,
-                                                  t=torch.zeros(B, device=device),
-                                                  return_recon=True)
-                                recon_est = quick_out["reconstructed"]
-                            model.train()
+                            # [Scheme A 修复 CheckpointError]
+                            #   1) 使用 raw_model (DDP 内部 module), 绕开 DDP 的
+                            #      TorchDispatchMode hook, 避免 "两次 DDP forward"
+                            #      扰动 checkpoint recompute 的元数据;
+                            #   2) 使用 inference_mode (比 no_grad 更严格), 完全
+                            #      不建图、不写 version counter;
+                            #   3) 显式禁用 autocast, 让 quick forward 在 fp32
+                            #      下稳定运行 (recon_est 之后会 detach, 不参与
+                            #      主训练反向);
+                            #   4) 末尾只把 module 切回 train() 模式; 不要调用
+                            #      DDP 包装器的 train()/eval() 切换, 防止同步位
+                            #      错乱.
+                            raw_model.eval()
+                            with torch.inference_mode(), \
+                                 torch.amp.autocast('cuda', enabled=False):
+                                quick_out = raw_model(x=degraded_g, wavelengths=wav_g,
+                                                      t=torch.zeros(B, device=device),
+                                                      return_recon=True)
+                                recon_est = quick_out["reconstructed"].clone()
+                            raw_model.train()
+                            # inference_mode 产出的 tensor 不能参与 autograd,
+                            # 上面 .clone() 已脱离 inference tensor; 再 detach()
+                            # 保证后续运算不会尝试反向到 quick forward.
                             noise_est = (degraded_g - recon_est).detach()
-                            # 渐进混合
                             noise_pattern = noise_alpha * noise_exact + (1 - noise_alpha) * noise_est
                         else:
                             noise_pattern = noise_exact

@@ -32,7 +32,7 @@ model:
 
   # ---- NRG: Noise Residual Guidance ----
   nrg:
-    n_ops: 12                    # 退化算子数量 (11 退化 + 1 clean)
+    n_ops: 13                    # 退化算子数量 (12 退化 + 1 clean/residual)
     p_uncond: 0.2                # CFG dropout 概率 (20% 时间置零 z_n)
     p_clean: 0.05                # 训练时 5% 样本不加退化 → 学会识别 clean
 
@@ -73,6 +73,9 @@ data:
     stripe_prob: 0.5
     stripe_intensity: [0.05, 0.5]
     impulse_noise_ratio: [0.001, 0.02]
+    # 新增: band_dropout — 整波段失效 (控制在可通过 spectral inpainting 恢复的区间)
+    band_dropout_ratio: [0.02, 0.25]
+    band_dropout_fill: "zero"
     # P_hsi
     spectral_smooth_sigma: [0.3, 3.0]
     smile_shift_pixels: [0.0, 1.0]      # 2→1, 真实 Smile 一般 <1 像素
