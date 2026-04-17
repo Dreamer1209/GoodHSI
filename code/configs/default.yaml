@@ -30,10 +30,11 @@ model:
     #   OutputProj: 128 → 32  (零初始化)
     #   Total: 20 blocks
 
-  # ---- 噪声类型头 ----
-  noise_head:
-    hidden_dim: 64                # NoiseHead 隐层维度
-    n_ops: 11                    # 退化算子数量
+  # ---- NRG: Noise Residual Guidance ----
+  nrg:
+    n_ops: 12                    # 退化算子数量 (11 退化 + 1 clean)
+    p_uncond: 0.2                # CFG dropout 概率 (20% 时间置零 z_n)
+    p_clean: 0.05                # 训练时 5% 样本不加退化 → 学会识别 clean
 
   # ---- 解码器 ----
   enable_decoder: true            # 启用 SpectralDecoder
@@ -41,9 +42,9 @@ model:
 # ---- 数据 ----
 data:
   patch_size: 256                  # 空间裁剪大小 (256 → backbone 下到 64)
-  batch_size: 8                    # per GPU (3D conv 204ch@256² 限制)
-  gradient_accumulation_steps: 1   # 无需累积, batch=8×4GPU=32 全局
-  num_workers: 8                  # per GPU
+  batch_size: 2                    # per GPU (batch=2: decoder 全参数训练, 显存可控)
+  gradient_accumulation_steps: 4   # 等效 per-GPU batch=8, 全局=64
+  num_workers: 8                  # per GPU (batch=2 省显存, 可加 workers 加速)
 
   # 双波段分组 (5 个数据集)
   groups:
@@ -100,20 +101,26 @@ training:
   warmup_epochs: 5
 
   # 损失权重
-  alpha: 0.03                    # L_noise 权重 (降低到3%, 防止梯度被 L_noise 主导)
+  alpha: 0.3                     # L_noise 权重
   gamma: 0.1                     # 预留
 
-  # 损失预热 (Loss Warmup) — 代替分阶段训练
+  # NRG 噪声输入渐进替换策略
+  # 从精确噪声平滑过渡到估计噪声, 缩小 train/test gap
+  nrg_progressive:
+    start_epoch: 10              # 开始混合的 epoch
+    end_epoch: 30                # 完全切换到估计噪声的 epoch
+    # 比例: α = max(0, 1 - (epoch - start) / (end - start))
+    # noise = α * (degraded - clean) + (1-α) * (degraded - recon)
+
+  # NRG: 无需 noise warmup（噪声分类器输入是精确噪声，从 epoch 1 就有效）
   loss_warmup:
-    noise_start: 0.15            # L_noise 从 15% epoch (epoch 15) 开始渐入
-    noise_end: 0.30              # L_noise 在 30% epoch (epoch 30) 达到全权重
     recon_start: 0.05            # L_recon 从 5% epoch 开始渐入
     recon_end: 0.15              # L_recon 在 15% epoch 达到全权重
 
   grad_clip: 1.0
   save_every: 10
   log_every: 10
-  val_every: 1
+  val_every: 5
 
 # ---- 路径 ----
 paths:

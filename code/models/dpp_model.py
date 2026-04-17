@@ -239,6 +239,10 @@ class DPPModel(nn.Module):
             raise RuntimeError("SpectralDecoder 未启用")
         return self.decoder(feat, skip_x, wavelengths)
 
+    def _decoder_forward(self, feat, skip_x, wavelengths, encoder_features):
+        """Decoder forward wrapper for gradient checkpointing."""
+        return self.decoder(feat, skip_x, wavelengths, encoder_features=encoder_features)
+
     def forward(
         self,
         x: torch.Tensor,

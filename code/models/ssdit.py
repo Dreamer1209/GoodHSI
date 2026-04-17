@@ -31,12 +31,7 @@ import torch.nn.functional as F
 from typing import Optional
 from einops import rearrange
 
-# Mamba (可选): 如果安装了 mamba_ssm 则使用 CUDA 内核, 否则回退到窗口注意力
-try:
-    from mamba_ssm import Mamba
-    HAS_MAMBA = True
-except ImportError:
-    HAS_MAMBA = False
+
 
 
 # ==============================================================================
@@ -209,7 +204,7 @@ class WindowSpatialAttention(nn.Module):
 
         # ★ SCA: Learned Spectral Kernel
         # Step 1: 投影到 per-head 核空间
-        phi = self.spectral_kernel_proj(x_windows.detach())  # detach: 省显存, kernel 通过输出学习
+        phi = self.spectral_kernel_proj(x_windows)  # batch=2: 显存充足, 不需 detach
         BnW, N = phi.shape[:2]
         phi = phi.view(BnW, N, self.n_heads, self.kernel_dim)  # [B*nW, N, heads, kd]
         phi = phi.permute(0, 2, 1, 3)  # [B*nW, heads, N, kd]
@@ -346,7 +341,7 @@ class SpectralTransposedAttention(nn.Module):
         x_pool = x_pool.view(B, self.n_heads, self.head_dim, -1)  # [B, heads, hd, ps²]
 
         # Step 2: 投影到核空间 + cosine similarity
-        psi = self.spatial_kernel_proj(x_pool.detach())  # detach: 省显存, kernel 通过输出学习
+        psi = self.spatial_kernel_proj(x_pool)  # batch=2: 显存充足, 不需 detach
         psi = F.normalize(psi, dim=-1)
 
         # Step 3: 空间共现相似度 → 偏置
@@ -393,94 +388,6 @@ class GatedFFN(nn.Module):
         x = self.pw2(x1 * x2)
         return x
 
-
-# ==============================================================================
-# Mamba Spatial Scan (线性复杂度全局空间感受野)
-# ==============================================================================
-
-class MambaSpatialScan(nn.Module):
-    """四向 Mamba 空间扫描 — O(N) 全局空间感受野。
-
-    物理动机:
-        空间退化(条纹噪声/全局模糊)需要全局空间信息,
-        窗口注意力只能看 8×8 局部区域, Mamba 能看全图。
-
-    四向扫描 (VMamba 风格):
-        ① 行正向: 左上→右下 (row-major)   — 捕捉水平纹理
-        ② 行反向: 右下→左上               — 补全水平方向因果性
-        ③ 列正向: 左上→右下 (column-major) — 捕捉垂直条纹噪声
-        ④ 列反向: 右下→左上               — 补全垂直方向因果性
-
-    为什么需要列扫描:
-        row-major 中, 相邻列像素间隔 W 步, Mamba 几乎看不到竖直模式
-        column-major 中, 相邻列像素相邻, 条纹噪声变成连续信号
-
-    融合: 4 个方向通过可学习权重加权平均, 自适应选择信息方向
-
-    复杂度: O(4N) — 仍为关于空间分辨率线性
-
-    Args:
-        dim: 特征维度
-        d_state: SSM 状态维度
-        d_conv: 局部卷积核大小
-        expand: 内部扩展比
-    """
-
-    def __init__(self, dim: int, d_state: int = 16, d_conv: int = 4, expand: int = 2) -> None:
-        super().__init__()
-
-        # 四个方向的 Mamba 实例
-        self.mamba_row_fwd = Mamba(d_model=dim, d_state=d_state, d_conv=d_conv, expand=1)
-        self.mamba_row_bwd = Mamba(d_model=dim, d_state=d_state, d_conv=d_conv, expand=1)
-        self.mamba_col_fwd = Mamba(d_model=dim, d_state=d_state, d_conv=d_conv, expand=1)
-        self.mamba_col_bwd = Mamba(d_model=dim, d_state=d_state, d_conv=d_conv, expand=1)
-
-        # 可学习融合权重 (初始化为均匀 1/4)
-        self.fusion_weight = nn.Parameter(torch.ones(4) * 0.25)
-
-        # 输出投影 (融合后 refine, identity 初始化)
-        self.out_proj = nn.Conv2d(dim, dim, 1, bias=False)
-        nn.init.zeros_(self.out_proj.weight)
-        with torch.no_grad():
-            for i in range(dim):
-                self.out_proj.weight[i, i, 0, 0] = 1.0
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: [B, C, H, W]
-        Returns:
-            [B, C, H, W]
-        """
-        B, C, H, W = x.shape
-
-        # ① 行正向扫描: [B, C, H, W] → [B, H*W, C] (row-major)
-        x_row = x.permute(0, 2, 3, 1).reshape(B, H * W, C)
-        out_row_fwd = self.mamba_row_fwd(x_row)
-
-        # ② 行反向扫描
-        out_row_bwd = self.mamba_row_bwd(x_row.flip(1)).flip(1)
-
-        # ③ 列正向扫描: [B, C, H, W] → [B, W, H, C] → [B, H*W, C] (column-major)
-        x_col = x.permute(0, 3, 2, 1).reshape(B, H * W, C)
-        out_col_fwd = self.mamba_col_fwd(x_col)
-
-        # ④ 列反向扫描
-        out_col_bwd = self.mamba_col_bwd(x_col.flip(1)).flip(1)
-
-        # 可学习加权融合
-        w = F.softmax(self.fusion_weight, dim=0)
-
-        # 行方向结果: [B, H*W, C] → [B, H, W, C]
-        out_row = (w[0] * out_row_fwd + w[1] * out_row_bwd).reshape(B, H, W, C)
-
-        # 列方向结果: [B, H*W, C] → [B, W, H, C] → [B, H, W, C]
-        out_col = (w[2] * out_col_fwd + w[3] * out_col_bwd).reshape(B, W, H, C).permute(0, 2, 1, 3)
-
-        # 融合: [B, H, W, C] → [B, C, H, W]
-        out = (out_row + out_col).permute(0, 3, 1, 2)
-
-        return self.out_proj(out)
 
 
 # ==============================================================================
@@ -552,7 +459,6 @@ class SSDiTBlock(nn.Module):
         t_dim: 时间步嵌入维度
         ffn_expansion: FFN 扩展比
         shift: 是否使用 shifted window
-        use_mamba: 是否使用 Mamba (否则用 Window Attention)
     """
 
     def __init__(
@@ -563,7 +469,6 @@ class SSDiTBlock(nn.Module):
         t_dim: int = 256,
         ffn_expansion: int = 2,
         shift: bool = False,
-        use_mamba: bool = False,
     ) -> None:
         super().__init__()
 
@@ -577,14 +482,11 @@ class SSDiTBlock(nn.Module):
         nn.init.zeros_(self.adaLN_modulation[-1].weight)
         nn.init.zeros_(self.adaLN_modulation[-1].bias)
 
-        # ① 空间注意力: Mamba (全局 O(N)) 或 Window Attention (局部 O(w²N))
+        # ① 空间注意力: Window Attention (局部 O(w²N))
         self.norm1 = nn.GroupNorm(1, dim)
-        if use_mamba and HAS_MAMBA:
-            self.spatial_attn = MambaSpatialScan(dim=dim)
-        else:
-            self.spatial_attn = WindowSpatialAttention(
-                dim=dim, n_heads=n_heads, window_size=window_size, shift=shift,
-            )
+        self.spatial_attn = WindowSpatialAttention(
+            dim=dim, n_heads=n_heads, window_size=window_size, shift=shift,
+        )
 
         # ② STA: Spectral Transposed Attention (SCA 的对偶)
         self.norm2 = nn.GroupNorm(1, dim)
@@ -780,7 +682,6 @@ class SSUNetBackbone(nn.Module):
         window_sizes = 8,
         t_dim: int = 128,
         ffn_expansion: int = 2,
-        use_mamba: bool = True,
     ) -> None:
         super().__init__()
 
@@ -844,7 +745,7 @@ class SSUNetBackbone(nn.Module):
                 SSDiTBlock(
                     dim=level_dim, n_heads=n_heads, window_size=level_ws,
                     t_dim=t_dim, ffn_expansion=ffn_expansion,
-                    shift=(j % 2 == 1), use_mamba=False,  # Encoder: Window Attn only
+                    shift=(j % 2 == 1),
                 )
                 for j in range(n_blks)
             ])
@@ -864,7 +765,7 @@ class SSUNetBackbone(nn.Module):
             SSDiTBlock(
                 dim=bottleneck_dim, n_heads=n_heads, window_size=bottleneck_ws,
                 t_dim=t_dim, ffn_expansion=ffn_expansion,
-                shift=(j % 2 == 1), use_mamba=False,  # 统一使用 SCA, 不依赖 Mamba
+                shift=(j % 2 == 1),
             )
             for j in range(bottleneck_blocks)
         ])
@@ -894,7 +795,7 @@ class SSUNetBackbone(nn.Module):
                 SSDiTBlock(
                     dim=level_dim, n_heads=n_heads, window_size=level_ws,
                     t_dim=t_dim, ffn_expansion=ffn_expansion,
-                    shift=(j % 2 == 1), use_mamba=False,  # Decoder: Window Attn only
+                    shift=(j % 2 == 1),
                 )
                 for j in range(n_blks)
             ])
@@ -908,7 +809,7 @@ class SSUNetBackbone(nn.Module):
         proj_str = f", proj={dim}→{inner_dim}" if dim != inner_dim else ""
         rank = int(os.environ.get("LOCAL_RANK", 0))
         if rank == 0:
-            spatial_type = "Mamba" if (use_mamba and HAS_MAMBA) else "WindowAttn"
+            spatial_type = "WindowAttn"
             print(f"[SSUNet] {n_levels} levels, {total_blocks} total blocks, "
                   f"dims={dims}, encoder={encoder_blocks}, bottleneck={bottleneck_blocks}, "
                   f"window_sizes={ws_list}{proj_str}, spatial={spatial_type}")
@@ -964,6 +865,9 @@ class SSUNetBackbone(nn.Module):
             else:
                 x = blk(x, t_emb)
 
+        # 保存 bottneck 特征 (用于 NoiseHead 噪声分类)
+        bottleneck_feat = x  # [B, dims[-1], H/4, W/4]
+
         # ====== Decoder ======
         for i in range(self.n_levels):
             x = self.upsample_layers[i](x)
@@ -983,6 +887,10 @@ class SSUNetBackbone(nn.Module):
         # 输出投影: inner_dim → c_anchor
         x = self.output_proj(x)
 
+        result = {
+            "output": x,
+            "bottleneck_feat": bottleneck_feat,  # [B, dims[-1], H/4, W/4]
+        }
         if return_multi_scale:
-            return {"output": x, "encoder_features": encoder_features}
-        return x
+            result["encoder_features"] = encoder_features
+        return result

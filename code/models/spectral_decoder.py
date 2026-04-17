@@ -149,7 +149,7 @@ class SpectralDecoder(nn.Module):
         # 从 adapter 获取架构参数
         self.n_heads = adapter.n_heads
         self.head_dim = adapter.head_dim
-        self.scale = adapter.scale
+        self.scale = adapter.head_dim ** -0.5  # 解码器用固定 scale
         self.d_model = adapter.d_model
         self.c_anchor = adapter.c_anchor
 
@@ -225,11 +225,9 @@ class SpectralDecoder(nn.Module):
 
     def _compute_attn_weights(self, input_wavelengths: torch.Tensor) -> torch.Tensor:
         """计算解码注意力权重。Returns [n_heads, C_in, C_anchor]"""
-        with torch.no_grad():
-            input_feat = self._shared_cwpe(input_wavelengths.unsqueeze(0))
-            anchor_feat = self._shared_cwpe(self._shared_anchor_wavelengths.unsqueeze(0))
-        input_feat = input_feat.detach()
-        anchor_feat = anchor_feat.detach()
+        # batch=2: 显存充足, 不需 no_grad/detach
+        input_feat = self._shared_cwpe(input_wavelengths.unsqueeze(0))
+        anchor_feat = self._shared_cwpe(self._shared_anchor_wavelengths.unsqueeze(0))
 
         Q = self.q_proj(input_feat)
         K = self.k_proj(anchor_feat)
@@ -304,24 +302,17 @@ class SpectralDecoder(nn.Module):
         attn_weights = self._compute_attn_weights(input_wavelengths)
         feat_flat = feat.permute(0, 2, 3, 1).reshape(N, C_anchor, 1)
 
+        # _decode_chunk: 不做 gradient checkpointing
+        # (use_reentrant=False 会捕获外层 graph tensors, 导致 shape/dtype mismatch)
+        # 显存节省由 spectral_refine checkpoint (Step 5) 和模型级 checkpoint 处理
         cs = self.chunk_size
-        use_ckpt = self.training and self.gradient_checkpointing
-
         if N <= cs:
-            if use_ckpt:
-                coarse_flat = checkpoint(self._decode_chunk, feat_flat, attn_weights,
-                                         use_reentrant=False)
-            else:
-                coarse_flat = self._decode_chunk(feat_flat, attn_weights)
+            coarse_flat = self._decode_chunk(feat_flat, attn_weights)
         else:
             chunks = []
             for i in range(0, N, cs):
                 chunk = feat_flat[i:i + cs]
-                if use_ckpt:
-                    out = checkpoint(self._decode_chunk, chunk, attn_weights,
-                                     use_reentrant=False)
-                else:
-                    out = self._decode_chunk(chunk, attn_weights)
+                out = self._decode_chunk(chunk, attn_weights)
                 chunks.append(out)
             coarse_flat = torch.cat(chunks, dim=0)
 
@@ -340,14 +331,10 @@ class SpectralDecoder(nn.Module):
         # Step 4: 光谱自注意力 (NEW: 波段间信息交换, 保证光谱连续性)
         residual = self.spectral_self_attn(residual)
 
-        # Step 5: 3D Spectral Refinement (gradient checkpoint 节省显存)
+        # Step 5: 3D Spectral Refinement
+        # (整个 decoder 已在 dpp_model 层做 checkpoint, 此处不再嵌套)
         residual_3d = residual.unsqueeze(1)  # [B, 1, C, H, W]
-        if self.training and self.gradient_checkpointing:
-            spectral_correction = torch.utils.checkpoint.checkpoint(
-                self.spectral_refine, residual_3d, use_reentrant=False
-            ).squeeze(1)
-        else:
-            spectral_correction = self.spectral_refine(residual_3d).squeeze(1)
+        spectral_correction = self.spectral_refine(residual_3d).squeeze(1)
         residual = residual + spectral_correction
 
         return residual

@@ -127,24 +127,20 @@ def compute_losses(
     noise_logits: torch.Tensor,
     noise_labels: torch.Tensor,
     t: torch.Tensor,
-    alpha: float = 1.0,
-    epoch: int = 1,
-    total_epochs: int = 200,
-    noise_warmup_start: float = 0.2,
-    noise_warmup_end: float = 0.3,
+    alpha: float = 0.3,
     reconstructed: torch.Tensor = None,
     clean_image: torch.Tensor = None,
     sam_weight: float = 0.1,
     **kwargs,  # 兼容旧参数
 ) -> dict:
-    """计算 DPP v2 损失函数。
+    """计算 DPP v2 + NRG 损失函数。
 
     Loss 结构:
-        total = L_recon + β·L_sam + α·noise_w·L_noise
+        total = L_recon + β·L_sam + α·L_noise
 
         - L_recon: 主 Loss — 图像空间重建 Charbonnier
         - L_sam:   光谱角 — 保证光谱分布一致性 (SAM)
-        - L_noise: 辅助 — 噪声分类 BCE (带 warmup)
+        - L_noise: 退化分类 — BCE (无 warmup, 因为噪声分类器输入是精确噪声)
     """
     device = noise_logits.device
     eps = 1e-6
@@ -156,29 +152,27 @@ def compute_losses(
         L_recon = torch.sqrt((reconstructed - clean_image) ** 2 + eps).mean()
 
         # L_sam: Spectral Angle Mapper Loss
-        # SAM = arccos( <pred, clean> / (||pred|| × ||clean||) )
-        # 直接优化光谱角度, 让每个像素的光谱曲线形状一致
-        pred_norm = F.normalize(reconstructed, p=2, dim=1)  # 沿波段维度归一化
+        pred_norm = F.normalize(reconstructed, p=2, dim=1)
         clean_norm = F.normalize(clean_image, p=2, dim=1)
         cos_sim = (pred_norm * clean_norm).sum(dim=1).clamp(-1 + eps, 1 - eps)
-        L_sam = torch.acos(cos_sim).mean()  # SAM in radians
+        L_sam = torch.acos(cos_sim).mean()
 
-    # L_noise: 噪声类型分类 (带 warmup, 低 t 时信号更强)
-    noise_w = _warmup_weight(epoch, total_epochs, noise_warmup_start, noise_warmup_end)
-    soft_weight = (1 - t)
+    # L_noise: 退化类型分类 (NRG: 无需 warmup)
+    pos_weight = torch.tensor([4.0] * noise_logits.size(-1),
+                              device=noise_logits.device)
     bce = F.binary_cross_entropy_with_logits(
-        noise_logits, noise_labels, reduction='none'
+        noise_logits, noise_labels, reduction='none', pos_weight=pos_weight
     ).mean(dim=-1)
-    L_noise = (soft_weight * bce).mean()
+    L_noise = bce.mean()
 
-    total = L_recon + sam_weight * L_sam + alpha * noise_w * L_noise
+    total = L_recon + sam_weight * L_sam + alpha * L_noise
 
     return {
         "total": total,
         "L_recon": L_recon,
         "L_sam": L_sam,
         "L_noise": L_noise,
-        "noise_w": noise_w,
+        "noise_w": 1.0,
     }
 
 
@@ -224,8 +218,10 @@ def epoch_visualize(
                 x_t = scheduler_fm.interpolate(clean_g, degraded_g, t)
 
                 feat_xt = raw_model.encode(x_t, wav_g)
+                noise_pattern = degraded_g - clean_g
                 output = raw_model(x=x_t, wavelengths=wav_g, t=t,
-                                   pre_encoded=feat_xt, return_recon=True)
+                                   pre_encoded=feat_xt, return_recon=True,
+                                   noise_pattern=noise_pattern)
                 reconstructed = output.get("reconstructed", None)
 
                 for i in range(B):
@@ -343,6 +339,7 @@ def train(
     local_rank: int = 0,
     world_size: int = 1,
     use_amp: bool = True,
+    max_samples: int = None,
 ) -> str:
     """主训练函数 (支持单卡和 DDP 多卡)。"""
 
@@ -381,9 +378,29 @@ def train(
 
     ckpt_dir = path_cfg.get("checkpoint_dir", "./experiments/checkpoints")
     log_dir = path_cfg.get("log_dir", "./experiments/logs")
+    exp_name = config.get("_exp_name", "default")
+    exp_dir = config.get("_exp_dir", "./experiments")
     if is_main_process(rank):
         os.makedirs(ckpt_dir, exist_ok=True)
         os.makedirs(log_dir, exist_ok=True)
+
+        # 保存冻结配置到实验目录
+        config_save_path = os.path.join(exp_dir, "config.yaml")
+        if not os.path.exists(config_save_path):
+            # 过滤掉内部字段 (_开头)
+            save_cfg = {k: v for k, v in config.items() if not k.startswith("_")}
+            with open(config_save_path, "w") as f:
+                yaml.dump(save_cfg, f, default_flow_style=False, allow_unicode=True)
+
+        # 创建 latest 软链接
+        base_dir = os.path.dirname(exp_dir)
+        latest_link = os.path.join(base_dir, "latest")
+        try:
+            if os.path.islink(latest_link):
+                os.unlink(latest_link)
+            os.symlink(os.path.abspath(exp_dir), latest_link)
+        except OSError:
+            pass
 
     if dry_run:
         epochs = 1
@@ -393,6 +410,8 @@ def train(
     log("=" * 70, rank)
     log("DPP v2 (Dense Physical Prompting) — 连续退化建模训练", rank)
     log("=" * 70, rank)
+    log(f"  实验名称:     {exp_name}", rank)
+    log(f"  实验目录:     {exp_dir}", rank)
     log(f"  设备:         {device}", rank)
     log(f"  DDP:          {'✅ ' + str(world_size) + ' GPUs' if ddp else '❌ 单卡'}", rank)
     bb_cfg = model_cfg.get('backbone', {})
@@ -408,8 +427,17 @@ def train(
     log(f"  Epochs:       {epochs}", rank)
     log(f"  LR:           {lr} (effective: {lr * world_size:.2e} with {world_size} GPUs)", rank)
     log(f"  梯度累积:     {accum_steps} 步 (等效 per-GPU batch={data_cfg.get('batch_size', 2) * accum_steps})", rank)
+    nrg_cfg = model_cfg.get('nrg', model_cfg.get('noise_encoder', {}))
+    p_uncond = nrg_cfg.get('p_uncond', 0.2)
+    p_clean = nrg_cfg.get('p_clean', 0.05)
+    prog_cfg = train_cfg.get('nrg_progressive', {})
+    prog_start = prog_cfg.get('start_epoch', 10)
+    prog_end = prog_cfg.get('end_epoch', 30)
     log(f"  α (noise):    {alpha}", rank)
-    log(f"  L_noise 预热: epoch {noise_warmup_start*100:.0f}%~{noise_warmup_end*100:.0f}%", rank)
+    log(f"  NRG p_uncond: {p_uncond}", rank)
+    log(f"  NRG p_clean:  {p_clean} (clean sample injection)", rank)
+    log(f"  NRG LR:       1e-3 (independent, no warmup)", rank)
+    log(f"  NRG schedule: epoch {prog_start}→{prog_end} (exact→estimated, progressive)", rank)
     log(f"  t_sampling:   {fm_cfg.get('t_sampling', 'beta')}", rank)
     groups_cfg = data_cfg.get("groups", {})
     vis_names = [d.get("path", "").split("/")[-1] for d in groups_cfg.get("vis", {}).get("datasets", [])]
@@ -429,7 +457,7 @@ def train(
         visnir_dirs=visnir_dirs,
         patch_size=data_cfg.get("patch_size", 128),
         degradation_config=data_cfg.get("degradation", {}),
-        max_samples=3 if dry_run else None,
+        max_samples=3 if dry_run else max_samples,
         verbose=is_main_process(rank),
     )
 
@@ -477,12 +505,12 @@ def train(
     log("\n[2/4] 初始化模型...", rank)
     model = DPPModel.from_config(config).to(device)
 
-    # Adapter + Backbone + Decoder 启用 gradient checkpointing (省显存)
-    model.adapter.gradient_checkpointing = True
+    # Backbone + NRG 启用 gradient checkpointing (省显存)
+    # Adapter: 不启用 — 内部无 checkpoint 调用点
+    # Decoder: 不启用 — 内部使用 detach() 与 use_reentrant=False 不兼容
     model.backbone.gradient_checkpointing = True
-    if model.enable_decoder:
-        model.decoder.gradient_checkpointing = True
-    log("  [MEM] Gradient checkpointing: adapter + backbone + decoder", rank)
+    model.noise_spatial_encoder.gradient_checkpointing = True
+    log("  [MEM] Gradient checkpointing: backbone + NRG (decoder excluded)", rank)
 
     # DDP 包装 (所有参数都在 forward 内使用, 无需 find_unused)
     if ddp:
@@ -499,16 +527,17 @@ def train(
 
     if is_main_process(rank):
         for name, module in [
-            ("Adapter", raw_model.adapter),
+            ("DualAdapter", raw_model.adapter),
             ("TimeEmbed", raw_model.time_embed),
             ("Backbone", raw_model.backbone),
-            ("NoiseHead", raw_model.noise_head),
+            ("NoiseSpatEncoder", raw_model.noise_spatial_encoder),
+            ("NoiseClassifier", raw_model.noise_classifier),
         ]:
             n = sum(p.numel() for p in module.parameters())
-            print(f"    {name:15s}: {n:>10,}")
+            print(f"    {name:18s}: {n:>10,}")
         if raw_model.enable_decoder:
             n = sum(p.numel() for p in raw_model.decoder.parameters())
-            print(f"    {'Decoder':15s}: {n:>10,}")
+            print(f"    {'Decoder':18s}: {n:>10,}")
 
     # ==================== 优化器 ====================
     scheduler_fm = ContinuousDegradationScheduler(
@@ -519,7 +548,27 @@ def train(
 
     # DDP 线性缩放学习率
     effective_lr = lr * world_size if ddp else lr
-    optimizer = torch.optim.AdamW(model.parameters(), lr=effective_lr, weight_decay=weight_decay)
+
+    # NRG: 统一优化器 (z_n 不 detach, 所有参数统一训练)
+    # NRG own 参数: adapter.noise_conv + adapter.noise_head_logits + noise_spatial_encoder + noise_classifier
+    nrg_own_ids = set()
+    for p in raw_model.adapter.noise_conv.parameters():
+        nrg_own_ids.add(id(p))
+    nrg_own_ids.add(id(raw_model.adapter.noise_head_logits))
+    for p in raw_model.noise_spatial_encoder.parameters():
+        nrg_own_ids.add(id(p))
+    for p in raw_model.noise_classifier.parameters():
+        nrg_own_ids.add(id(p))
+
+    nrg_params = [p for p in model.parameters() if id(p) in nrg_own_ids]
+    main_params = [p for p in model.parameters() if id(p) not in nrg_own_ids]
+
+    nrg_lr = 1e-3  # NRG 独立高学习率 (不受 warmup 影响)
+    optimizer = torch.optim.AdamW([
+        {"params": main_params, "lr": effective_lr, "weight_decay": weight_decay},
+        {"params": nrg_params, "lr": nrg_lr, "weight_decay": weight_decay},
+    ])
+
     lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     warmup_epochs = train_cfg.get("warmup_epochs", 5)
@@ -536,7 +585,10 @@ def train(
         ckpt = torch.load(resume_path, map_location=device)
         raw_model.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            try:
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            except Exception:
+                log("  [WARN] 优化器状态不兼容, 使用新优化器", rank)
         if "scaler_state_dict" in ckpt:
             scaler.load_state_dict(ckpt["scaler_state_dict"])
         if "scheduler_state_dict" in ckpt:
@@ -558,10 +610,15 @@ def train(
     csv_path = os.path.join(log_dir, "training_log.csv")
     csv_fields = ["epoch", "train_total", "train_recon", "train_sam", "train_noise",
                   "val_loss", "psnr_db", "sam_deg", "noise_f1",
+                  "psnr_t0", "sam_t0",
                   "lr", "noise_weight", "epoch_time_s"]
     if is_main_process(rank):
-        with open(csv_path, "w", newline="") as f:
-            csv.writer(f).writerow(csv_fields)
+        # Resume 时追加而非覆盖, 避免丢失之前 epoch 的日志
+        if resume_path and os.path.isfile(csv_path):
+            log(f"  [LOG] 训练日志 (追加模式): {csv_path}", rank)
+        else:
+            with open(csv_path, "w", newline="") as f:
+                csv.writer(f).writerow(csv_fields)
         log(f"  [LOG] 训练日志: {csv_path}", rank)
 
     training_start_time = time.time()
@@ -599,30 +656,67 @@ def train(
                         t = scheduler_fm.sample_t(B, device)
                         x_t = scheduler_fm.interpolate(clean_g, degraded_g, t)
 
-                        # Step 2: 端到端前向传播
-                        # adapter 在 DDP forward 内调用, 会被 L_recon 梯度训练
+                        # Step 2: NRG 噪声模式 (渐进替换)
+                        # 计算精确噪声比例 α: epoch≤start → 1.0, epoch≥end → 0.0
+                        if epoch <= prog_start:
+                            noise_alpha = 1.0
+                        elif epoch >= prog_end:
+                            noise_alpha = 0.0
+                        else:
+                            noise_alpha = 1.0 - (epoch - prog_start) / (prog_end - prog_start)
+
+                        noise_exact = degraded_g - clean_g
+
+                        if noise_alpha < 1.0:
+                            # 需要估计噪声: 先做 unconditional forward
+                            # 用 eval() 模式: 自动关闭 Dropout + checkpoint,
+                            # 避免 no_grad forward 污染 RNG 状态导致
+                            # checkpoint recompute shape 不匹配 (CheckpointError)
+                            model.eval()
+                            with torch.no_grad():
+                                quick_out = model(x=degraded_g, wavelengths=wav_g,
+                                                  t=torch.zeros(B, device=device),
+                                                  return_recon=True)
+                                recon_est = quick_out["reconstructed"]
+                            model.train()
+                            noise_est = (degraded_g - recon_est).detach()
+                            # 渐进混合
+                            noise_pattern = noise_alpha * noise_exact + (1 - noise_alpha) * noise_est
+                        else:
+                            noise_pattern = noise_exact
+
+                        # Clean sample injection: p_clean 概率注入干净样本
+                        # 让模型学会识别 “无退化” 状态
+                        clean_mask = torch.rand(B, device=device) < p_clean
+                        if clean_mask.any():
+                            # 干净样本: noise_pattern ≈ 0, 退化图 = 干净图
+                            noise_pattern[clean_mask] = 0.0
+                            degraded_g[clean_mask] = clean_g[clean_mask].clone()
+                            # 更新标签: 清零前 11 个退化标签, 第 12 个 (clean) 置 1
+                            noise_labels[clean_mask] = 0.0
+                            noise_labels[clean_mask, -1] = 1.0
+                            # 重新计算 x_t (degraded 已更新)
+                            x_t = scheduler_fm.interpolate(clean_g, degraded_g, t)
+
+                        # Step 3: 端到端前向传播 (NRG 噪声条件 + CFG dropout)
                         output = model(x=x_t, wavelengths=wav_g, t=t,
-                                       return_recon=True)
+                                       return_recon=True,
+                                       noise_pattern=noise_pattern,
+                                       apply_cfg_dropout=True)
+                        del noise_pattern, x_t, degraded_g  # 提前释放
                         reconstructed = output.get("reconstructed", None)
 
-                        # 释放大张量
-                        del degraded_g, x_t
-
-                        # Step 3: 计算 Loss
+                        # Step 4: 计算 Loss
                         loss_dict = compute_losses(
                             noise_logits=output["noise_logits"],
                             noise_labels=noise_labels,
                             t=t,
                             alpha=alpha,
-                            epoch=epoch,
-                            total_epochs=epochs,
-                            noise_warmup_start=noise_warmup_start,
-                            noise_warmup_end=noise_warmup_end,
                             reconstructed=reconstructed,
                             clean_image=clean_g if reconstructed is not None else None,
                         )
                         group_losses.append(loss_dict)
-                        del clean_g, reconstructed
+                        del clean_g, reconstructed, output
 
                     # 除以 accum_steps 使梯度量级等价于大 batch
                     total_loss = sum(ld["total"] for ld in group_losses) / len(group_losses) / accum_steps
@@ -644,7 +738,9 @@ def train(
             if is_update_step:
                 if grad_clip > 0:
                     scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    # 分组 clip: main 和 NRG 分开 clip
+                    nn.utils.clip_grad_norm_(main_params, grad_clip)
+                    nn.utils.clip_grad_norm_(nrg_params, grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -670,19 +766,28 @@ def train(
         if is_main_process(rank):
             print()
 
-        # 学习率调度 (warmup)
+        # 学习率调度 (warmup) — NRG 参数不受 warmup 影响
         if epoch <= warmup_epochs:
             warmup_factor = epoch / warmup_epochs
-            for pg in optimizer.param_groups:
-                pg['lr'] = effective_lr * warmup_factor
+            # 只 warmup 主参数 (param_groups[0]), NRG (param_groups[1]) 保持固定 lr
+            base_optimizer = optimizer.optimizer if hasattr(optimizer, 'optimizer') else optimizer
+            base_optimizer.param_groups[0]['lr'] = effective_lr * warmup_factor
+            # NRG param_groups[1] 保持 nrg_lr 不变
         else:
             lr_scheduler.step()
+
 
         for k in epoch_losses:
             epoch_losses[k] /= max(n_batches, 1)
 
-        # 计算当前 epoch 的预热权重用于日志
-        cur_noise_w = _warmup_weight(epoch, epochs, noise_warmup_start, noise_warmup_end)
+        # NRG 模式指示
+        if epoch <= prog_start:
+            nrg_mode = f"exact (α=1.0)"
+        elif epoch >= prog_end:
+            nrg_mode = f"estimated (α=0.0)"
+        else:
+            _a = 1.0 - (epoch - prog_start) / (prog_end - prog_start)
+            nrg_mode = f"mixed (α={_a:.2f})"
         epoch_time = time.time() - epoch_start_time
         # ETA 计算 (epoch 级)
         elapsed_total = time.time() - training_start_time
@@ -696,18 +801,20 @@ def train(
             f"Epoch [{epoch:>3d}/{epochs}]  "
             f"Train: L_recon={epoch_losses['L_recon']:.6f} "
             f"L_sam={epoch_losses['L_sam']:.4f} "
-            f"L_noise={epoch_losses['L_noise']:.4f}×{cur_noise_w:.2f}  "
+            f"L_noise={epoch_losses['L_noise']:.4f} [{nrg_mode}]  "
             f"total={epoch_losses['total']:.6f}  |  "
             f"LR={lr_now:.2e}  |  Time={epoch_time:.0f}s  |  ETA={eta_h}h{eta_m:02d}m", rank
         )
 
         # ---- 验证 (每 val_freq 个 epoch 或最后一个 epoch) ----
-        val_freq = train_cfg.get("val_freq", 5)
+        val_freq = train_cfg.get("val_every", train_cfg.get("val_freq", 1))
         run_val = (epoch % val_freq == 0) or (epoch == epochs) or dry_run
         val_loss = 0.0
         psnr_mean = 0.0
         sam_mean = 0.0
         noise_f1 = 0.0
+        psnr_t0 = 0.0  # t=0 真实推理 PSNR
+        sam_t0 = 0.0   # t=0 真实推理 SAM
 
         if run_val:
             torch.cuda.empty_cache()  # 释放训练缓存, 给验证腾空间
@@ -736,17 +843,16 @@ def train(
                         t = scheduler_fm.sample_t(B, device)
                         x_t = scheduler_fm.interpolate(clean_g, degraded_g, t)
 
+                        noise_pattern_val = degraded_g - clean_g
                         output = raw_model(x=x_t, wavelengths=wav_g, t=t,
-                                           return_recon=True)
+                                           return_recon=True,
+                                           noise_pattern=noise_pattern_val)
                         reconstructed = output.get("reconstructed", None)
 
                         vl = compute_losses(
                             noise_logits=output["noise_logits"],
                             noise_labels=noise_labels,
                             t=t, alpha=alpha,
-                            epoch=epoch, total_epochs=epochs,
-                            noise_warmup_start=noise_warmup_start,
-                            noise_warmup_end=noise_warmup_end,
                             reconstructed=reconstructed,
                             clean_image=clean_g,
                         )
@@ -759,7 +865,7 @@ def train(
                         all_noise_preds.append((torch.sigmoid(output["noise_logits"]) > 0.5).float().cpu())
                         all_noise_gts.append(noise_labels.cpu())
 
-                        # PSNR & SAM (per sample)
+                        # PSNR & SAM (per sample, 随机 t)
                         if reconstructed is not None:
                             recon_cpu = reconstructed.cpu().clamp(0, 1)
                             clean_cpu = clean_g.cpu()
@@ -777,6 +883,38 @@ def train(
                                 cos_angle = (dot / (norm_r * norm_c)).clamp(-1, 1)
                                 sam_i = torch.acos(cos_angle).mean().item() * 180.0 / np.pi
                                 all_sam_vals.append(sam_i)
+
+            # ============ t=0 真实推理评估 ============
+            # 模拟实际推理: 输入纯退化图 (t=0), 直接修复
+            all_psnr_t0 = []
+            all_sam_t0 = []
+            with torch.no_grad():
+                for batch in val_loader:
+                    for group in batch["groups"]:
+                        clean_g = group["clean"].to(device, non_blocking=True)
+                        degraded_g = group["degraded"].to(device, non_blocking=True)
+                        wav_g = group["wavelengths"].to(device, non_blocking=True)
+                        B = clean_g.size(0)
+
+                        # t=0: 输入 = 纯退化图, 目标 = 干净图
+                        t_zero = torch.zeros(B, device=device)
+                        output_t0 = raw_model(x=degraded_g, wavelengths=wav_g,
+                                              t=t_zero, return_recon=True)
+                        recon_t0 = output_t0.get("reconstructed", None)
+
+                        if recon_t0 is not None:
+                            recon_cpu = recon_t0.cpu().clamp(0, 1)
+                            clean_cpu = clean_g.cpu()
+                            for i in range(B):
+                                mse_i = ((recon_cpu[i] - clean_cpu[i]) ** 2).mean().item()
+                                all_psnr_t0.append(-10 * np.log10(mse_i + 1e-10))
+                                r = recon_cpu[i].reshape(recon_cpu.shape[1], -1)
+                                c = clean_cpu[i].reshape(clean_cpu.shape[1], -1)
+                                dot = (r * c).sum(dim=0)
+                                norm_r = r.norm(dim=0) + 1e-8
+                                norm_c = c.norm(dim=0) + 1e-8
+                                cos_angle = (dot / (norm_r * norm_c)).clamp(-1, 1)
+                                all_sam_t0.append(torch.acos(cos_angle).mean().item() * 180.0 / np.pi)
 
             # DDP: 聚合验证 loss
             if ddp:
@@ -810,12 +948,23 @@ def train(
                 psnr_mean = np.mean(all_psnr_vals) if all_psnr_vals else 0.0
                 sam_mean = np.mean(all_sam_vals) if all_sam_vals else 0.0
 
+                psnr_t0 = np.mean(all_psnr_t0) if all_psnr_t0 else 0.0
+                sam_t0 = np.mean(all_sam_t0) if all_sam_t0 else 0.0
+
+            # 验证日志
             log(
                 f"Epoch [{epoch:>3d}/{epochs}]  "
                 f"Val: {val_loss:.6f}  |  "
                 f"PSNR={psnr_mean:.2f}dB  |  "
-                f"SAM={sam_mean:.2f}°  |  "
+                f"SAM={sam_mean:.2f}\u00b0  |  "
                 f"Noise-F1={noise_f1:.4f}", rank
+            )
+            # ★ t=0 真实推理指标 (最重要!)
+            log(
+                f"          \u2192 t=0 修复:  "
+                f"PSNR={psnr_t0:.2f}dB  |  "
+                f"SAM={sam_t0:.2f}\u00b0  "
+                f"(真实推理场景: degraded \u2192 clean)", rank
             )
 
         # ---- 可视化 (仅 rank 0) ----
@@ -842,6 +991,8 @@ def train(
                     "epoch": epoch,
                     "model_state_dict": raw_model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
+                    "scaler_state_dict": scaler.state_dict(),
+                    "scheduler_state_dict": lr_scheduler.state_dict(),
                     "val_loss": best_val_loss,
                     "config": config,
                 }, save_path)
@@ -874,8 +1025,10 @@ def train(
                     f"{psnr_mean:.2f}",
                     f"{sam_mean:.2f}",
                     f"{noise_f1:.4f}",
+                    f"{psnr_t0:.2f}",
+                    f"{sam_t0:.2f}",
                     f"{lr_now:.2e}",
-                    f"{cur_noise_w:.3f}",
+                    f"1.000",
                     f"{epoch_time:.1f}",
                 ])
 
@@ -933,10 +1086,15 @@ def main():
     parser = argparse.ArgumentParser(description="DPP v2 训练 (支持多 GPU)")
     parser.add_argument("--config", type=str,
                         default=os.path.join(os.path.dirname(__file__), "configs", "default.yaml"))
+    parser.add_argument("--exp_name", type=str, default=None,
+                        help="实验名称, 输出保存到 experiments/<exp_name>/. "
+                             "不指定则按时间戳自动生成")
     parser.add_argument("--dry_run", action="store_true", help="1 epoch 小数据验证")
     parser.add_argument("--gpu", type=int, default=0, help="单卡模式 GPU 编号 (-1=CPU, DDP 时忽略)")
     parser.add_argument("--resume", type=str, default=None, help="恢复训练的 checkpoint 路径")
     parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--max_samples", type=int, default=None,
+                        help="限制每个数据集加载的最大文件数 (快速验证用)")
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--noise_warmup", type=float, nargs=2, default=None,
                         metavar=("START", "END"),
@@ -949,6 +1107,32 @@ def main():
     config = load_config(args.config) if os.path.exists(args.config) else {
         "model": {}, "data": {}, "training": {}, "paths": {}, "flow_matching": {}
     }
+
+    # ==================== 实验目录管理 ====================
+    # 每个实验独立目录: experiments/<exp_name>/
+    #   ├── config.yaml        (冻结的完整配置)
+    #   ├── checkpoints/       (模型权重)
+    #   ├── logs/              (CSV + 可视化)
+    #   │   ├── training_log.csv
+    #   │   ├── training_curves.png
+    #   │   └── vis/           (epoch 可视化)
+    #   └── nohup.out          (终端输出, 手动重定向)
+    from datetime import datetime
+    base_dir = config.get("paths", {}).get("output_dir", "./experiments")
+    if args.exp_name:
+        exp_name = args.exp_name
+    else:
+        # 自动生成: 时间戳 + backbone 类型
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        bb_type = config.get("model", {}).get("backbone", {}).get("type", "ssdit")
+        exp_name = f"{ts}_{bb_type}"
+    exp_dir = os.path.join(base_dir, exp_name)
+
+    # 更新 paths 到实验子目录
+    config.setdefault("paths", {})["checkpoint_dir"] = os.path.join(exp_dir, "checkpoints")
+    config.setdefault("paths", {})["log_dir"] = os.path.join(exp_dir, "logs")
+    config["_exp_name"] = exp_name
+    config["_exp_dir"] = exp_dir
 
     # CLI 覆盖
     if args.epochs is not None:
@@ -981,7 +1165,7 @@ def main():
         start = time.time()
         train(config, device, dry_run=args.dry_run,
               ddp=ddp, rank=rank, local_rank=local_rank, world_size=world_size,
-              use_amp=not args.no_amp)
+              use_amp=not args.no_amp, max_samples=args.max_samples)
         elapsed = time.time() - start
         log(f"\n总耗时: {elapsed:.1f}s ({elapsed / 60:.1f}min)", rank)
     finally:
